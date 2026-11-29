@@ -1,141 +1,56 @@
 # Audio Visualizer
 
-A beautiful, real-time audio visualizer built with React and the Web Audio API. Experience your music like never before with multiple visualization modes and stunning visual effects.
+A real-time audio visualizer that runs entirely in the browser. It shows a
+file, your microphone, or a built-in demo loop as a spectrum, a waveform, a
+radial spectrum, or a scrolling spectrogram.
 
-![Audio Visualizer Demo](https://via.placeholder.com/800x400/6366f1/ffffff?text=Audio+Visualizer+Demo)
+Live: https://xunjianyin.github.io/Audio-Visualizer/
 
-## Features
+## Sources
 
-### 🎵 Audio Sources
-- **File Upload**: Load your favorite audio files (MP3, WAV, etc.)
-- **Microphone Input**: Real-time visualization of microphone audio
-- **Playback Controls**: Play, pause, stop, and seek through tracks
+- **Demo**: an 8-bar loop (drums, bass, pad, arpeggio) synthesized in the
+  browser with the Web Audio API. No file or permission needed.
+- **File**: open or drag and drop any file the browser can decode (MP3, WAV,
+  OGG, FLAC, M4A, ...). The file is decoded locally and never uploaded.
+- **Microphone**: live input. It is analysed only, never played back to the
+  speakers, so there is no feedback.
 
-### 🎨 Visualization Modes
-- **Bar Spectrum**: Classic frequency bars with gradient colors and glow effects
-- **Waveform**: Smooth waveform display showing audio amplitude over time
-- **Circular Spectrum**: Radial frequency display for a unique perspective
-- **Particles**: Dynamic particle system that reacts to audio intensity
+## Views
 
-### ✨ Visual Effects
-- Gradient colors and glow effects
-- Smooth animations and transitions
-- Responsive design that works on all screen sizes
-- Glass morphism UI with modern styling
+| Key | View | What it shows |
+| --- | --- | --- |
+| 1 | Spectrum | Log-frequency bars (30 Hz to 16 kHz) with peak markers |
+| 2 | Waveform | Triggered oscilloscope trace, about 40 ms, with auto gain |
+| 3 | Radial | Mirrored log spectrum around a ring, waveform inside |
+| 4 | Spectrogram | Frequency over time, log frequency axis |
 
-## Tech Stack
+Other keys: Space play or pause, Left and Right seek 5 s, M mute.
 
-- **Frontend**: React 18 with TypeScript
-- **Audio**: Web Audio API (AudioContext, AnalyserNode)
-- **Visualization**: HTML5 Canvas 2D
-- **Styling**: TailwindCSS with custom gradients and animations
-- **Build Tool**: Create React App
+## Signal processing
 
-## Getting Started
+- `AnalyserNode` with an FFT size of 8192 (about 5.9 Hz per bin at 48 kHz),
+  read as float dB values.
+- Bands are spaced logarithmically. A band wider than one bin takes its
+  strongest bin; a band narrower than one bin (the low end) interpolates
+  between neighbouring bins.
+- Levels map -88 dB to -22 dB onto 0 to 1 and are clamped, after a tilt of
+  3 dB per octave around 1 kHz so that high frequencies stay visible.
+- Bars rise quickly and fall at a fixed rate; the volume slider changes only
+  what you hear, not what is analysed.
 
-### Prerequisites
-- Node.js (version 14 or higher)
-- npm or yarn
-
-### Installation
-
-1. Clone the repository:
-```bash
-git clone <repository-url>
-cd audio-visualizer
-```
-
-2. Install dependencies:
-```bash
-npm install
-```
-
-3. Start the development server:
-```bash
-npm start
-```
-
-4. Open your browser and navigate to `http://localhost:3000`
-
-### Building for Production
+## Development
 
 ```bash
-npm run build
+npm ci
+npm run dev       # local dev server
+npm run build     # type-check and build into build/
+npm run deploy    # build and publish build/ to the gh-pages branch
 ```
 
-This creates an optimized production build in the `build` folder.
+Built with React 18, TypeScript and Vite. Source files:
 
-## Usage
-
-1. **Load Audio**: Click "Load Audio File" to select an audio file from your device, or click "Use Microphone" to visualize real-time microphone input.
-
-2. **Choose Visualization**: Select from four different visualization modes:
-   - Bar Spectrum for classic frequency bars
-   - Waveform for amplitude visualization
-   - Circular for radial frequency display
-   - Particles for dynamic particle effects
-
-3. **Control Playback**: Use the play/pause/stop controls to manage audio playback. The progress bar shows current position in the track.
-
-## Architecture
-
-```
-App
- ├── useAudioManager (Custom hook for Web Audio API)
- │    ├── AudioContext management
- │    ├── AnalyserNode configuration
- │    ├── File loading and microphone access
- │    └── Real-time audio data extraction
- ├── VisualizerCanvas
- │    ├── BarSpectrum renderer
- │    ├── Waveform renderer
- │    ├── CircularSpectrum renderer
- │    └── ParticleSystem renderer
- └── ControlsPanel (UI controls and mode selection)
-```
-
-## Browser Compatibility
-
-- Chrome 66+ (recommended)
-- Firefox 60+
-- Safari 14.1+
-- Edge 79+
-
-Note: Microphone access requires HTTPS in production environments.
-
-## Performance
-
-The visualizer is optimized for smooth 60fps performance:
-- Efficient Canvas 2D rendering
-- Optimized frequency data processing
-- Responsive animation frame management
-- Memory-efficient audio buffer handling
-
-## Future Enhancements
-
-- [ ] WebGL/Three.js integration for advanced 3D effects
-- [ ] Screenshot and video recording capabilities
-- [ ] Interactive mouse/touch effects
-- [ ] Custom color themes and presets
-- [ ] Audio effects and filters
-- [ ] Playlist support
-- [ ] Full-screen mode
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- Web Audio API documentation and examples
-- React and TypeScript communities
-- TailwindCSS for beautiful styling utilities
-- Canvas 2D rendering techniques and optimizations
+- `src/audio/engine.ts`: AudioContext, sources, playback, microphone
+- `src/audio/demo.ts`: the synthesized demo loop
+- `src/audio/analysis.ts`: log bands and dB mapping
+- `src/components/VisualizerCanvas.tsx`: the four views (Canvas 2D, high-DPI aware)
+- `src/App.tsx`: layout, controls, keyboard and drag and drop
