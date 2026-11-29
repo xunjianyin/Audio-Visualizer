@@ -1,387 +1,330 @@
-import React, { useRef, useEffect, useCallback, useState } from 'react';
-import { AudioData } from '../hooks/useAudioManager';
+import { useEffect, useRef } from 'react';
+import type { AudioEngine } from '../audio/engine';
+import { Band, bandLevels, freqToX, makeBands } from '../audio/analysis';
 
-export type VisualizerMode = 'bars' | 'waveform' | 'circular' | 'particles' | 'spectrogram';
+export type VisualizerMode = 'spectrum' | 'waveform' | 'radial' | 'spectrogram';
 
-interface VisualizerCanvasProps {
-  audioData: AudioData | null;
+export const MODES: { id: VisualizerMode; label: string }[] = [
+  { id: 'spectrum', label: 'Spectrum' },
+  { id: 'waveform', label: 'Waveform' },
+  { id: 'radial', label: 'Radial' },
+  { id: 'spectrogram', label: 'Spectrogram' },
+];
+
+const C = {
+  signal: '#f0b04a',
+  signalDeep: '#c4692d',
+  peak: '#fbe6bd',
+  grid: 'rgba(160, 176, 204, 0.10)',
+  label: 'rgba(160, 176, 204, 0.55)',
+};
+
+const FREQ_TICKS: [number, string][] = [
+  [50, '50'], [100, '100'], [200, '200'], [500, '500'],
+  [1000, '1k'], [2000, '2k'], [5000, '5k'], [10000, '10k'],
+];
+
+// Spectrogram colour map: background -> indigo -> rust -> amber -> pale.
+const STOPS: [number, [number, number, number]][] = [
+  [0, [21, 27, 39]], [0.3, [43, 58, 104]], [0.55, [150, 62, 72]],
+  [0.78, [234, 150, 62]], [1, [255, 244, 214]],
+];
+const LUT = (() => {
+  const lut = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s = 0;
+    while (s < STOPS.length - 2 && t > STOPS[s + 1][0]) s++;
+    const [t0, c0] = STOPS[s];
+    const [t1, c1] = STOPS[s + 1];
+    const u = (t - t0) / (t1 - t0);
+    for (let k = 0; k < 3; k++) lut[i * 3 + k] = c0[k] + (c1[k] - c0[k]) * u;
+  }
+  return lut;
+})();
+
+interface Props {
+  engine: AudioEngine;
   mode: VisualizerMode;
-  width: number;
-  height: number;
-  className?: string;
 }
 
-export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
-  audioData,
-  mode,
-  width,
-  height,
-  className = '',
-}) => {
+export function VisualizerCanvas({ engine, mode }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animationFrameRef = useRef<number | null>(null);
-  const [isTransitioning, setIsTransitioning] = useState(false);
-  const [previousMode, setPreviousMode] = useState<VisualizerMode>(mode);
-  const [transitionProgress, setTransitionProgress] = useState(0);
-  const spectrogramDataRef = useRef<ImageData | null>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
 
-  // Bar Spectrum Visualizer
-  const drawBarSpectrum = useCallback((
-    ctx: CanvasRenderingContext2D,
-    frequencyData: Uint8Array,
-    canvasWidth: number,
-    canvasHeight: number,
-    beatDetected: boolean = false,
-    bassEnergy: number = 0
-  ) => {
-    const barCount = Math.min(frequencyData.length / 4, 128); // Limit bars for performance
-    const barWidth = canvasWidth / barCount;
-    const barSpacing = barWidth * 0.1;
-    const actualBarWidth = barWidth - barSpacing;
-
-    // Create gradient - brighter on beat
-    const gradient = ctx.createLinearGradient(0, canvasHeight, 0, 0);
-    if (beatDetected) {
-      gradient.addColorStop(0, '#ef4444'); // Bright red on beat
-      gradient.addColorStop(0.5, '#f97316'); // Orange
-      gradient.addColorStop(1, '#eab308'); // Yellow
-    } else {
-      const intensity = bassEnergy * 0.5 + 0.5; // Modulate with bass energy
-      gradient.addColorStop(0, `rgba(71, 85, 105, ${intensity})`);
-      gradient.addColorStop(0.5, `rgba(100, 116, 139, ${intensity})`);
-      gradient.addColorStop(1, `rgba(148, 163, 184, ${intensity})`);
-    }
-
-    ctx.fillStyle = gradient;
-
-    for (let i = 0; i < barCount; i++) {
-      const dataIndex = Math.floor((i / barCount) * frequencyData.length);
-      let barHeight = (frequencyData[dataIndex] / 255) * canvasHeight * 0.8;
-      
-      // Scale bars on beat
-      if (beatDetected) {
-        barHeight *= 1.2; // 20% taller on beat
-      }
-      
-      const x = i * barWidth + barSpacing / 2;
-      const y = canvasHeight - barHeight;
-
-      ctx.fillRect(x, y, actualBarWidth, barHeight);
-      
-      // Add subtle reflection
-      ctx.globalAlpha = 0.2;
-      ctx.fillRect(x, canvasHeight, actualBarWidth, -barHeight * 0.2);
-      ctx.globalAlpha = 1;
-    }
-  }, []);
-
-  // Waveform Visualizer
-  const drawWaveform = useCallback((
-    ctx: CanvasRenderingContext2D,
-    timeData: Uint8Array,
-    canvasWidth: number,
-    canvasHeight: number
-  ) => {
-    const centerY = canvasHeight / 2;
-    const amplitude = canvasHeight * 0.4;
-
-    // Create gradient for the line
-    const gradient = ctx.createLinearGradient(0, 0, canvasWidth, 0);
-    gradient.addColorStop(0, '#475569');
-    gradient.addColorStop(0.5, '#64748b');
-    gradient.addColorStop(1, '#94a3b8');
-
-    ctx.strokeStyle = gradient;
-    ctx.lineWidth = 2;
-
-    ctx.beginPath();
-    
-    for (let i = 0; i < timeData.length; i++) {
-      const x = (i / timeData.length) * canvasWidth;
-      const y = centerY + ((timeData[i] - 128) / 128) * amplitude;
-      
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    
-    ctx.stroke();
-  }, []);
-
-  // Circular Spectrum Visualizer
-  const drawCircularSpectrum = useCallback((
-    ctx: CanvasRenderingContext2D,
-    frequencyData: Uint8Array,
-    canvasWidth: number,
-    canvasHeight: number
-  ) => {
-    const centerX = canvasWidth / 2;
-    const centerY = canvasHeight / 2;
-    const radius = Math.min(canvasWidth, canvasHeight) * 0.3;
-    const barCount = Math.min(frequencyData.length / 2, 180);
-
-    // Create radial gradient
-    const gradient = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, radius * 2);
-    gradient.addColorStop(0, '#475569');
-    gradient.addColorStop(0.5, '#64748b');
-    gradient.addColorStop(1, '#94a3b8');
-
-    ctx.strokeStyle = gradient;
-
-    for (let i = 0; i < barCount; i++) {
-      const angle = (i / barCount) * Math.PI * 2;
-      const dataIndex = Math.floor((i / barCount) * frequencyData.length);
-      const barHeight = (frequencyData[dataIndex] / 255) * radius * 0.8;
-      
-      const x1 = centerX + Math.cos(angle) * radius;
-      const y1 = centerY + Math.sin(angle) * radius;
-      const x2 = centerX + Math.cos(angle) * (radius + barHeight);
-      const y2 = centerY + Math.sin(angle) * (radius + barHeight);
-
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-  }, []);
-
-  // Simple Particle System
-  const drawParticles = useCallback((
-    ctx: CanvasRenderingContext2D,
-    frequencyData: Uint8Array,
-    canvasWidth: number,
-    canvasHeight: number,
-    beatDetected: boolean = false,
-    bassEnergy: number = 0
-  ) => {
-    let particleCount = 50;
-    const centerX = canvasWidth / 2;
-    const centerY = canvasHeight / 2;
-
-    // Calculate average frequency for particle behavior
-    const avgFreq = frequencyData.reduce((sum, val) => sum + val, 0) / frequencyData.length;
-    const intensity = avgFreq / 255;
-
-    // Beat effects
-    if (beatDetected) {
-      particleCount = 100; // More particles on beat
-      ctx.fillStyle = `rgba(239, 68, 68, ${intensity * 1.5})`; // Bright red
-    } else {
-      ctx.fillStyle = `rgba(100, 116, 139, ${intensity})`;
-    }
-
-    for (let i = 0; i < particleCount; i++) {
-      const angle = (i / particleCount) * Math.PI * 2;
-      let distance = intensity * 200;
-      let size = 2 + intensity * 6;
-      
-      // Beat expansion
-      if (beatDetected) {
-        distance *= 1.5;
-        size *= 1.3;
-      }
-      
-      const x = centerX + Math.cos(angle) * distance;
-      const y = centerY + Math.sin(angle) * distance;
-
-      ctx.beginPath();
-      ctx.arc(x, y, size, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }, []);
-
-  // Spectrogram Visualizer
-  const drawSpectrogram = useCallback((
-    ctx: CanvasRenderingContext2D,
-    frequencyData: Uint8Array,
-    canvasWidth: number,
-    canvasHeight: number
-  ) => {
-    const frequencyBins = Math.min(frequencyData.length / 2, canvasHeight);
-    
-    // Shift existing spectrogram data to the left
-    if (spectrogramDataRef.current) {
-      const imageData = spectrogramDataRef.current;
-      const newImageData = ctx.createImageData(canvasWidth, canvasHeight);
-      
-      // Copy existing data shifted left by 1 pixel
-      for (let y = 0; y < canvasHeight; y++) {
-        for (let x = 0; x < canvasWidth - 1; x++) {
-          const srcIndex = ((y * canvasWidth) + (x + 1)) * 4;
-          const destIndex = ((y * canvasWidth) + x) * 4;
-          
-          newImageData.data[destIndex] = imageData.data[srcIndex];     // R
-          newImageData.data[destIndex + 1] = imageData.data[srcIndex + 1]; // G
-          newImageData.data[destIndex + 2] = imageData.data[srcIndex + 2]; // B
-          newImageData.data[destIndex + 3] = imageData.data[srcIndex + 3]; // A
-        }
-      }
-      
-      // Add new frequency column on the right
-      for (let y = 0; y < frequencyBins; y++) {
-        const frequencyIndex = Math.floor((y / frequencyBins) * frequencyData.length);
-        const intensity = frequencyData[frequencyIndex] / 255;
-        
-        // Convert intensity to color (blue to red gradient)
-        const r = Math.floor(intensity * 255);
-        const g = Math.floor(intensity * 128);
-        const b = Math.floor((1 - intensity) * 255);
-        
-        const pixelIndex = ((y * canvasWidth) + (canvasWidth - 1)) * 4;
-        newImageData.data[pixelIndex] = r;
-        newImageData.data[pixelIndex + 1] = g;
-        newImageData.data[pixelIndex + 2] = b;
-        newImageData.data[pixelIndex + 3] = 255;
-      }
-      
-      spectrogramDataRef.current = newImageData;
-      ctx.putImageData(newImageData, 0, 0);
-    } else {
-      // Initialize spectrogram
-      const imageData = ctx.createImageData(canvasWidth, canvasHeight);
-      
-      // Fill with black
-      for (let i = 0; i < imageData.data.length; i += 4) {
-        imageData.data[i + 3] = 255; // Alpha
-      }
-      
-      spectrogramDataRef.current = imageData;
-    }
-  }, []);
-
-  // Render a specific mode with optional opacity
-  const renderMode = useCallback((
-    ctx: CanvasRenderingContext2D,
-    renderMode: VisualizerMode,
-    audioData: AudioData,
-    opacity: number = 1
-  ) => {
-    if (opacity < 1) {
-      ctx.globalAlpha = opacity;
-    }
-
-    switch (renderMode) {
-      case 'bars':
-        drawBarSpectrum(ctx, audioData.frequencyData, ctx.canvas.width, ctx.canvas.height, audioData.beatDetected, audioData.bassEnergy);
-        break;
-      case 'waveform':
-        drawWaveform(ctx, audioData.timeData, ctx.canvas.width, ctx.canvas.height);
-        break;
-      case 'circular':
-        drawCircularSpectrum(ctx, audioData.frequencyData, ctx.canvas.width, ctx.canvas.height);
-        break;
-      case 'particles':
-        drawParticles(ctx, audioData.frequencyData, ctx.canvas.width, ctx.canvas.height, audioData.beatDetected, audioData.bassEnergy);
-        break;
-      case 'spectrogram':
-        drawSpectrogram(ctx, audioData.frequencyData, ctx.canvas.width, ctx.canvas.height);
-        break;
-    }
-
-    if (opacity < 1) {
-      ctx.globalAlpha = 1;
-    }
-  }, [drawBarSpectrum, drawWaveform, drawCircularSpectrum, drawParticles, drawSpectrogram]);
-
-  // Main render function
-  const render = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !audioData) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    // Clear canvas with fade effect
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.1)';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    if (isTransitioning && transitionProgress < 1) {
-      // During transition, render both modes with different opacities
-      const fadeOutOpacity = 1 - transitionProgress;
-      const fadeInOpacity = transitionProgress;
-
-      // Render previous mode fading out
-      if (fadeOutOpacity > 0) {
-        renderMode(ctx, previousMode, audioData, fadeOutOpacity);
-      }
-
-      // Render current mode fading in
-      if (fadeInOpacity > 0) {
-        renderMode(ctx, mode, audioData, fadeInOpacity);
-      }
-
-      // Update transition progress
-      setTransitionProgress(prev => {
-        const newProgress = prev + 0.05; // Adjust speed here
-        if (newProgress >= 1) {
-          setIsTransitioning(false);
-          return 1;
-        }
-        return newProgress;
-      });
-    } else {
-      // Normal rendering
-      renderMode(ctx, mode, audioData, 1);
-    }
-
-    animationFrameRef.current = requestAnimationFrame(render);
-  }, [audioData, mode, previousMode, isTransitioning, transitionProgress, renderMode]);
-
-  // Handle mode changes with transitions
   useEffect(() => {
-    if (mode !== previousMode) {
-      setIsTransitioning(true);
-      setTransitionProgress(0);
-      setPreviousMode(mode);
-    }
-  }, [mode, previousMode]);
+    const canvas = canvasRef.current!;
+    const ctx = canvas.getContext('2d')!;
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
-  // Start/stop animation based on audio data
-  useEffect(() => {
-    if (audioData) {
-      render();
-    } else {
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+    let w = 0, h = 0, dpr = 1;
+    let freq = new Float32Array(0);
+    let time = new Float32Array(0);
+    let rate = 0;
+
+    // Per-size state, rebuilt on resize or when the sample rate becomes known.
+    let barBands: Band[] = [], bars = new Float32Array(0), shown = new Float32Array(0);
+    let peaks = new Float32Array(0), peakHold = new Float32Array(0), peakVel = new Float32Array(0);
+    let ringBands: Band[] = [], ring = new Float32Array(0), ringShown = new Float32Array(0);
+    let rowBands: Band[] = [], rows = new Float32Array(0);
+    const hist = document.createElement('canvas');
+    const hctx = hist.getContext('2d')!;
+    let column: ImageData | null = null;
+    let scrollAcc = 0;
+
+    const PAD = { l: 14, r: 14, t: 18, b: 30 };
+
+    const layout = () => {
+      if (!rate) return;
+      const n = Math.max(32, Math.min(144, Math.floor((w - PAD.l - PAD.r) / 9)));
+      barBands = makeBands(n, rate, engine.analyser!.fftSize);
+      bars = new Float32Array(n); shown = new Float32Array(n);
+      peaks = new Float32Array(n); peakHold = new Float32Array(n); peakVel = new Float32Array(n);
+      ringBands = makeBands(90, rate, engine.analyser!.fftSize, 35, 12000);
+      ring = new Float32Array(90); ringShown = new Float32Array(90);
+      // Spectrogram history at device resolution.
+      const hw = Math.max(1, Math.round((w - 44 - PAD.r) * dpr));
+      const hh = Math.max(1, Math.round((h - PAD.t - PAD.b) * dpr));
+      const old = hist.width > 1 ? hctx.getImageData(0, 0, hist.width, hist.height) : null;
+      hist.width = hw; hist.height = hh;
+      hctx.fillStyle = `rgb(${LUT[0]},${LUT[1]},${LUT[2]})`;
+      hctx.fillRect(0, 0, hw, hh);
+      if (old && old.height === hh) hctx.putImageData(old, hw - old.width, 0);
+      rowBands = makeBands(hh, rate, engine.analyser!.fftSize);
+      rows = new Float32Array(hh);
+      column = hctx.createImageData(1, hh);
+    };
+
+    const resize = () => {
+      const r = canvas.getBoundingClientRect();
+      dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      w = r.width; h = r.height;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      layout();
+    };
+    const ro = new ResizeObserver(resize);
+    ro.observe(canvas);
+    resize();
+
+    const freqTicks = (x0: number, x1: number, y: number) => {
+      ctx.font = '11px system-ui, -apple-system, "Segoe UI", sans-serif';
+      ctx.fillStyle = C.label;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.strokeStyle = C.grid;
+      ctx.lineWidth = 1;
+      for (const [f, label] of FREQ_TICKS) {
+        const x = Math.round(x0 + freqToX(f) * (x1 - x0)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, y - 4); ctx.stroke();
+        ctx.fillText(label, x, y + 2);
       }
-    }
+      ctx.textAlign = 'right';
+      ctx.fillText('Hz', x1, y + 2);
+    };
 
-    return () => {
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+    const smooth = (target: Float32Array, out: Float32Array, dt: number) => {
+      const rise = Math.min(1, dt * 28);
+      const fall = (reduceMotion.matches ? 0.8 : 1.6) * dt;
+      for (let i = 0; i < out.length; i++) {
+        const v = target[i];
+        out[i] = v > out[i] ? out[i] + (v - out[i]) * rise : Math.max(v, out[i] - fall);
       }
     };
-  }, [audioData, render]);
 
-  // Handle canvas resize
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const drawSpectrum = (dt: number) => {
+      bandLevels(freq, barBands, bars);
+      smooth(bars, shown, dt);
+      const x0 = PAD.l, x1 = w - PAD.r, base = h - PAD.b, top = PAD.t;
+      const span = base - top;
+      freqTicks(x0, x1, base);
+      const n = shown.length;
+      const step = (x1 - x0) / n;
+      const bw = Math.max(1, step * 0.72);
+      const grad = ctx.createLinearGradient(0, base, 0, top);
+      grad.addColorStop(0, C.signalDeep);
+      grad.addColorStop(1, C.signal);
+      ctx.fillStyle = grad;
+      for (let i = 0; i < n; i++) {
+        const v = shown[i];
+        if (v <= 0.002) continue;
+        const bh = v * span;
+        ctx.fillRect(x0 + i * step + (step - bw) / 2, base - bh, bw, bh);
+      }
+      // Peak markers: hold, then fall with gravity.
+      ctx.fillStyle = C.peak;
+      for (let i = 0; i < n; i++) {
+        if (shown[i] >= peaks[i]) { peaks[i] = shown[i]; peakHold[i] = 0.6; peakVel[i] = 0; }
+        else if ((peakHold[i] -= dt) <= 0) { peakVel[i] += dt * 2.2; peaks[i] = Math.max(shown[i], peaks[i] - peakVel[i] * dt); }
+        if (peaks[i] > 0.01) ctx.fillRect(x0 + i * step + (step - bw) / 2, base - peaks[i] * span - 2, bw, 2);
+      }
+    };
 
-    canvas.width = width;
-    canvas.height = height;
+    let waveGain = 1;
+    const drawWaveform = (dt: number) => {
+      const n = time.length;
+      const win = Math.min(n >> 1, Math.round(rate * 0.04)); // about 40 ms on screen
+      // Trigger on a rising zero crossing so periodic signals stand still.
+      let start = 0;
+      for (let i = 1; i < n - win; i++) {
+        if (time[i - 1] < 0 && time[i] >= 0) { start = i; break; }
+      }
+      // Auto gain, like an oscilloscope's auto range: quiet passages are
+      // enlarged up to 8x; the factor is shown so the scale stays honest.
+      let peak = 0;
+      for (let i = 0; i <= win; i++) peak = Math.max(peak, Math.abs(time[start + i] || 0));
+      const target = peak > 1e-4 ? Math.min(8, Math.max(1, 0.8 / peak)) : waveGain;
+      waveGain += (target - waveGain) * Math.min(1, dt * (target < waveGain ? 12 : 1.5));
+      const mid = h / 2, amp = h / 2 - PAD.t;
+      ctx.strokeStyle = C.grid;
+      ctx.lineWidth = 1;
+      for (const g of [-0.5, 0, 0.5]) {
+        const y = Math.round(mid - g * amp) + 0.5;
+        ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(w - PAD.r, y); ctx.stroke();
+      }
+      ctx.strokeStyle = C.signal;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      const span = w - PAD.l - PAD.r;
+      const stride = Math.max(1, Math.floor(win / (span * dpr)));
+      for (let i = 0; i <= win; i += stride) {
+        const s = Math.max(-1, Math.min(1, (time[start + i] || 0) * waveGain));
+        const x = PAD.l + (i / win) * span;
+        const y = mid - s * amp;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.font = '11px system-ui, -apple-system, "Segoe UI", sans-serif';
+      ctx.fillStyle = C.label;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${(win / rate * 1000).toFixed(0)} ms window, gain ×${waveGain.toFixed(1)}`, w - PAD.r, h - PAD.b + 8);
+    };
 
-    // Clear canvas on resize
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(0, 0, width, height);
-    }
-  }, [width, height]);
+    const drawRadial = (dt: number) => {
+      bandLevels(freq, ringBands, ring);
+      smooth(ring, ringShown, dt);
+      const cx = w / 2, cy = h / 2;
+      const m = Math.min(w, h);
+      let bass = 0;
+      for (let i = 0; i < 12; i++) bass += ringShown[i];
+      bass /= 12;
+      const r0 = m * (0.2 + (reduceMotion.matches ? 0 : 0.025 * bass));
+      const len = m * 0.25;
+      const n = ringShown.length;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = Math.max(1.5, (Math.PI * r0) / n * 0.55);
+      // Mirrored: low frequencies at the bottom, high at the top, both sides.
+      for (const side of [-1, 1]) {
+        for (let i = 0; i < n; i++) {
+          const v = ringShown[i];
+          const a = Math.PI / 2 + side * (Math.PI * (i + 0.5)) / n;
+          const c = Math.cos(a), s = Math.sin(a);
+          ctx.strokeStyle = v > 0.75 ? C.peak : C.signal;
+          ctx.globalAlpha = 0.35 + 0.65 * v;
+          ctx.beginPath();
+          ctx.moveTo(cx + c * r0, cy + s * r0);
+          ctx.lineTo(cx + c * (r0 + 1 + v * len), cy + s * (r0 + 1 + v * len));
+          ctx.stroke();
+        }
+      }
+      ctx.globalAlpha = 1;
+      // Waveform ring inside.
+      const ri = r0 * 0.78;
+      ctx.strokeStyle = C.peak;
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      const pts = 256;
+      const step = Math.max(1, Math.floor(time.length / 2 / pts));
+      for (let i = 0; i <= pts; i++) {
+        const s = Math.max(-1, Math.min(1, time[(i % pts) * step] || 0));
+        const a = (i / pts) * Math.PI * 2 - Math.PI / 2;
+        const r = ri * (1 + 0.22 * s);
+        const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    };
 
-  return (
-    <canvas
-      ref={canvasRef}
-      width={width}
-      height={height}
-      className={`${className} rounded-lg`}
-      style={{ 
-        background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
-        border: '1px solid rgba(148, 163, 184, 0.2)'
-      }}
-    />
-  );
-};
+    const drawSpectrogram = (dt: number) => {
+      const x0 = 44, top = PAD.t;
+      const ph = h - PAD.t - PAD.b;
+      if (engine.active && column) {
+        scrollAcc += dt * 70 * dpr; // pixels per second
+        const dx = Math.floor(scrollAcc);
+        if (dx > 0) {
+          scrollAcc -= dx;
+          hctx.drawImage(hist, -dx, 0);
+          bandLevels(freq, rowBands, rows);
+          const d = column.data;
+          const hh = rows.length;
+          for (let y = 0; y < hh; y++) {
+            const v = rows[hh - 1 - y]; // low frequencies at the bottom
+            const k = Math.round(v * 255) * 3;
+            const o = y * 4;
+            d[o] = LUT[k]; d[o + 1] = LUT[k + 1]; d[o + 2] = LUT[k + 2]; d[o + 3] = 255;
+          }
+          for (let x = hist.width - dx; x < hist.width; x++) hctx.putImageData(column, x, 0);
+        }
+      }
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(hist, x0, top, w - x0 - PAD.r, ph);
+      // Frequency axis on the left.
+      ctx.font = '11px system-ui, -apple-system, "Segoe UI", sans-serif';
+      ctx.fillStyle = C.label;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (const [f, label] of FREQ_TICKS) {
+        if (f === 50 || f === 200 || f === 2000) continue;
+        const y = top + ph * (1 - freqToX(f));
+        ctx.fillText(label, x0 - 8, y);
+      }
+      ctx.textBaseline = 'top';
+      ctx.fillText('Hz', x0 - 8, h - PAD.b + 6);
+    };
+
+    let raf = 0;
+    let last = performance.now();
+    const frame = (now: number) => {
+      raf = requestAnimationFrame(frame);
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      const an = engine.analyser;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      if (!an || !engine.ctx) return;
+      if (rate !== engine.ctx.sampleRate || freq.length !== an.frequencyBinCount) {
+        rate = engine.ctx.sampleRate;
+        freq = new Float32Array(an.frequencyBinCount);
+        time = new Float32Array(an.fftSize);
+        layout();
+      }
+      an.getFloatFrequencyData(freq);
+      an.getFloatTimeDomainData(time);
+      if (!engine.active) {
+        // Paused or stopped: let the display decay instead of freezing on the last frame.
+        freq.fill(-Infinity);
+        time.fill(0);
+      }
+      switch (modeRef.current) {
+        case 'spectrum': drawSpectrum(dt); break;
+        case 'waveform': drawWaveform(dt); break;
+        case 'radial': drawRadial(dt); break;
+        case 'spectrogram': drawSpectrogram(dt); break;
+      }
+    };
+    raf = requestAnimationFrame(frame);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [engine]);
+
+  return <canvas ref={canvasRef} className="viz-canvas" aria-hidden="true" />;
+}
+
